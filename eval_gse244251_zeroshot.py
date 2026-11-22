@@ -176,6 +176,9 @@ def main():
     ap.add_argument("--regions-bed", default="/data2st1/junyi/generegion_vM23/cCRE_cpg.bed",
                     help="candidate window BED; empty string -> random genome windows")
     ap.add_argument("--mask-fraction", type=float, default=0.15)
+    ap.add_argument("--hole-width", type=int, default=0)
+    ap.add_argument("--selftrack", default="none", choices=["none", "5mc", "5hmc"],
+                    help="score every covered CpG with that query track absent (no position mask)")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--amp", action="store_true", default=True)
@@ -271,15 +274,25 @@ def main():
             if n_cov < args.min_cg:
                 continue
 
-            n_mask = max(1, int(round(args.mask_fraction * n_cov)))
-            idx = rng.choice(np.flatnonzero(covered), size=n_mask, replace=False)
-            pos_mask = np.zeros((1, seq_len, 1), dtype=np.float32)
-            pos_mask[0, idx, 0] = 1.0
+            if args.selftrack != "none":
+                pos_mask = np.zeros((1, seq_len, 1), dtype=np.float32)
+                sel = np.flatnonzero(covered)
+            else:
+                n_mask = max(1, int(round(args.mask_fraction * n_cov)))
+                idx = rng.choice(np.flatnonzero(covered), size=n_mask, replace=False)
+                pos_mask = np.zeros((1, seq_len, 1), dtype=np.float32)
+                if args.hole_width > 0:
+                    for _i in idx:
+                        pos_mask[0, max(0, _i - args.hole_width):min(seq_len, _i + args.hole_width + 1), 0] = 1.0
+                    sel = np.flatnonzero((pos_mask[0, :, 0] > 0) & covered)
+                else:
+                    pos_mask[0, idx, 0] = 1.0
+                    sel = idx
 
             unmasked_idx = covered.copy()
-            unmasked_idx[idx] = False
+            unmasked_idx[sel] = False
             for name, vals in (("5mc", m5c_vals), ("5hmc", h5c_vals)):
-                masked[name].append(vals[idx])
+                masked[name].append(vals[sel])
                 unmasked[name].append(vals[unmasked_idx])
 
             q5mc = torch.from_numpy(m5c_vals).view(1, seq_len, 1).to(device)
@@ -288,6 +301,10 @@ def main():
             seq_t = torch.from_numpy(seq_x).unsqueeze(0).to(device)
             pos_t = torch.from_numpy(pos_mask).to(device)
             qp = [torch.ones(1, 1, 1, device=device), torch.ones(1, 1, 1, device=device)]
+            if args.selftrack == "5mc":
+                qp[0] = torch.zeros(1, 1, 1, device=device)
+            elif args.selftrack == "5hmc":
+                qp[1] = torch.zeros(1, 1, 1, device=device)
             tp = [torch.zeros(1, 1, 1, device=device), torch.zeros(1, 1, 1, device=device)]
             amp_dtype = torch.bfloat16 if args.amp and device.type == "cuda" else torch.float32
 
@@ -300,12 +317,12 @@ def main():
                 )
             pred_5mc = preds[0][0, :, 0].float().cpu().numpy()
             pred_5hmc = preds[1][0, :, 0].float().cpu().numpy()
-            cell_pred["5mc"].append(pred_5mc[idx])
-            cell_pred["5hmc"].append(pred_5hmc[idx])
-            all_masked["5mc"].append(pred_5mc[idx])
-            all_masked["5hmc"].append(pred_5hmc[idx])
-            all_targets["5mc"].append(m5c_vals[idx])
-            all_targets["5hmc"].append(h5c_vals[idx])
+            cell_pred["5mc"].append(pred_5mc[sel])
+            cell_pred["5hmc"].append(pred_5hmc[sel])
+            all_masked["5mc"].append(pred_5mc[sel])
+            all_masked["5hmc"].append(pred_5hmc[sel])
+            all_targets["5mc"].append(m5c_vals[sel])
+            all_targets["5hmc"].append(h5c_vals[sel])
             n_windows += 1
 
         if n_windows == 0:
@@ -369,7 +386,8 @@ def main():
             "cell_types": args.cell_types,
             "max_windows_per_cell": args.max_windows,
             "min_cg": args.min_cg,
-            "mask_fraction": args.mask_fraction,
+            "mask_fraction": args.mask_fraction, "hole_width": args.hole_width,
+            "selftrack": args.selftrack,
             "atac_drop_p": 1.0,
             "rna_drop_p": 1.0,
             "mask": "shared 15% of covered CG sites",

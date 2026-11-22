@@ -138,6 +138,7 @@ def main():
     ap.add_argument("--genome", default="/data1st2/hannan_25/genome_ref/mm10/Mus_musculus.GRCm38.dna.primary_assembly.fa")
     ap.add_argument("--regions-bed", default="/data1st1/junyi/methdata/GSE279860_finetune_input/regions/cpg_test.bed")
     ap.add_argument("--mask-bp", type=int, default=50)
+    ap.add_argument("--selftrack", default="none", choices=["none", "5mc", "5hmc"])
     ap.add_argument("--mask-fraction", type=float, default=0.15)
     ap.add_argument("--value-scale", type=float, default=1.0)
     ap.add_argument("--min-cg", type=int, default=20)
@@ -192,17 +193,19 @@ def main():
         if cov_idx.size < args.min_cg:
             continue
 
-        n_mask = max(1, int(round(args.mask_fraction * cov_idx.size)))
-        seed_idx = rng.choice(cov_idx, size=n_mask, replace=False)
-        seed_idx.sort()
-
         pos_mask = np.zeros((1, seq_len, 1), dtype=np.float32)
-        if args.mask_bp <= 0:
-            pos_mask[0, seed_idx, 0] = 1.0
+        if args.selftrack != "none":
+            seed_idx = cov_idx.copy()
         else:
-            bp = args.mask_bp
-            for k in seed_idx:
-                pos_mask[0, max(0, k - bp):min(seq_len, k + bp + 1), 0] = 1.0
+            n_mask = max(1, int(round(args.mask_fraction * cov_idx.size)))
+            seed_idx = rng.choice(cov_idx, size=n_mask, replace=False)
+            seed_idx.sort()
+            if args.mask_bp <= 0:
+                pos_mask[0, seed_idx, 0] = 1.0
+            else:
+                bp = args.mask_bp
+                for k in seed_idx:
+                    pos_mask[0, max(0, k - bp):min(seq_len, k + bp + 1), 0] = 1.0
 
         # nearest other covered CpG distance (genomic spacing)
         spacing = np.full(seed_idx.size, 10**6, dtype=np.int32)
@@ -217,9 +220,13 @@ def main():
         seq_t = torch.from_numpy(seq_x).unsqueeze(0).to(device)
         pos_t = torch.from_numpy(pos_mask).to(device)
         qp = [torch.ones(1, 1, 1, device=device)] * 2
+        if args.selftrack == "5mc":
+            qp = [torch.zeros(1, 1, 1, device=device), torch.ones(1, 1, 1, device=device)]
+        elif args.selftrack == "5hmc":
+            qp = [torch.ones(1, 1, 1, device=device), torch.zeros(1, 1, 1, device=device)]
         tp = [torch.zeros(1, 1, 1, device=device)] * 2
 
-        with torch.no_grad(), torch.amp.autocast("cuda", enabled=device.type == "cuda"):
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float32, enabled=False):
             preds = model([q5mc, q5hmc], seq_t, ctx,
                           position_mask=pos_t, query_present=qp, track_present=tp)
         p5mc = preds[0][0, :, 0].float().cpu().numpy()[seed_idx]

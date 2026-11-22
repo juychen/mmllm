@@ -148,6 +148,8 @@ def main():
     ap.add_argument("--max-windows", type=int, default=100)
     ap.add_argument("--min-cg", type=int, default=20)
     ap.add_argument("--mask-fraction", type=float, default=0.15)
+    ap.add_argument("--hole-width", type=int, default=0)
+    ap.add_argument("--selftrack", default="none", choices=["none", "5mc", "5hmc"])
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--amp", action="store_true", default=True)
@@ -196,13 +198,26 @@ def main():
         if n_cov < args.min_cg:
             continue
 
-        n_mask = max(1, int(round(args.mask_fraction * n_cov)))
-        idx = rng.choice(np.flatnonzero(covered), size=n_mask, replace=False)
-        pm = np.zeros((1, seq_len, 1), dtype=np.float32)
-        pm[0, idx, 0] = 1.0
-        keep = covered.copy(); keep[idx] = False
+        if args.selftrack != "none":
+            idx = np.flatnonzero(covered)
+            pm = np.zeros((1, seq_len, 1), dtype=np.float32)
+            sel = idx
+        elif args.hole_width > 0:
+            n_mask = max(1, int(round(args.mask_fraction * n_cov)))
+            idx = rng.choice(np.flatnonzero(covered), size=n_mask, replace=False)
+            pm = np.zeros((1, seq_len, 1), dtype=np.float32)
+            for _i in idx:
+                pm[0, max(0, _i - args.hole_width):min(seq_len, _i + args.hole_width + 1), 0] = 1.0
+            sel = np.flatnonzero((pm[0, :, 0] > 0) & covered)
+        else:
+            n_mask = max(1, int(round(args.mask_fraction * n_cov)))
+            idx = rng.choice(np.flatnonzero(covered), size=n_mask, replace=False)
+            pm = np.zeros((1, seq_len, 1), dtype=np.float32)
+            pm[0, idx, 0] = 1.0
+            sel = idx
+        keep = covered.copy(); keep[sel] = False
         for nm, vals in (("5mc", m5c), ("5hmc", h5c)):
-            tgt[nm].append(vals[idx]); unm[nm].append(vals[keep])
+            tgt[nm].append(vals[sel]); unm[nm].append(vals[keep])
 
         q5mc = torch.from_numpy(m5c.astype(np.float32)).view(1, seq_len, 1).to(device)
         q5hmc = torch.from_numpy(h5c.astype(np.float32)).view(1, seq_len, 1).to(device)
@@ -211,13 +226,17 @@ def main():
         seq_t = torch.from_numpy(seq_x).unsqueeze(0).to(device)
         pm_t = torch.from_numpy(pm).to(device)
         qp = [torch.ones(1, 1, 1, device=device), torch.ones(1, 1, 1, device=device)]
+        if args.selftrack == "5mc":
+            qp[0] = torch.zeros(1, 1, 1, device=device)
+        elif args.selftrack == "5hmc":
+            qp[1] = torch.zeros(1, 1, 1, device=device)
         tp = [torch.ones(1, 1, 1, device=device), torch.zeros(1, 1, 1, device=device)]  # ATAC present, RNA absent
         amp_dtype = torch.bfloat16 if args.amp and device.type == "cuda" else torch.float32
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(args.amp and device.type == "cuda")):
             out = model([q5mc, q5hmc], seq_t, [qatac, qrna],
                         position_mask=pm_t, query_present=qp, track_present=tp)
-        pred["5mc"].append(out[0][0, :, 0].float().cpu().numpy()[idx])
-        pred["5hmc"].append(out[1][0, :, 0].float().cpu().numpy()[idx])
+        pred["5mc"].append(out[0][0, :, 0].float().cpu().numpy()[sel])
+        pred["5hmc"].append(out[1][0, :, 0].float().cpu().numpy()[sel])
         n_win += 1
 
     if n_win == 0:
@@ -247,7 +266,7 @@ def main():
             "m5c": args.m5c_bw, "hm5c": args.hm5c_bw, "atac": args.atac_bw,
             "rna": "zero (track_present=0)", "regions": args.regions_bed,
             "max_windows": args.max_windows, "min_cg": args.min_cg,
-            "mask_fraction": args.mask_fraction, "atac_scaling": "per-window minmax",
+            "mask_fraction": args.mask_fraction, "hole_width": args.hole_width, "selftrack": args.selftrack, "atac_scaling": "per-window minmax",
             "atac_drop_p": 0.0, "rna_drop_p": 1.0, "finetuned": False,
         },
         "n_windows": n_win,
