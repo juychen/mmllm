@@ -249,6 +249,7 @@ def compute_masked_reconstruction_loss(
     targets: list[torch.Tensor],
     position_mask: torch.Tensor,
     head_track_names: list[str],
+    ignore_zero_targets: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     losses = {}
     total = 0.0
@@ -257,6 +258,8 @@ def compute_masked_reconstruction_loss(
     else:
         masks = [position_mask] * len(head_track_names)
     for name, pred, target, pm in zip(head_track_names, preds, targets, masks):
+        if ignore_zero_targets:
+            pm = pm * (target.abs() > 0).float()
         loss = masked_mse_loss(pred, target, pm)
         losses[name] = float(loss.detach().cpu().item())
         total = total + loss
@@ -553,6 +556,7 @@ def evaluate(
     return_predictions: bool = False,
     loss_mask_mode: str = "loss",
     presence_fn=None,
+    ignore_zero_targets: bool = False,
 ):
     """Reconstruction metrics on a held-out loader (query tracks are the heads).
 
@@ -595,11 +599,13 @@ def evaluate(
             loss_mask = loss_mask.to(device)
             cpg_fwd = find_forward_cpg_positions(base_ids_batch).unsqueeze(-1).float().to(device)
             per_head_masks = []
-            for name in query_tracks:
+            for ti, name in enumerate(query_tracks):
                 if name in ("5mc", "5hmc"):
                     pm = hide_mask * cpg_fwd if loss_mask_mode in ("hide_cpg", "hide") else loss_mask
                 else:
                     pm = hide_mask if loss_mask_mode in ("hide_cpg", "hide") else loss_mask
+                if ignore_zero_targets:
+                    pm = pm * (queries[ti].abs() > 0).float()
                 per_head_masks.append(pm)
             loss_mask = per_head_masks
             targets = queries
@@ -608,7 +614,8 @@ def evaluate(
                 extra = presence_fn(queries[0].size(0)) if presence_fn is not None else {}
                 preds = model(queries, sequence_batch, context, position_mask=hide_mask, **extra)
                 total_loss, losses = compute_masked_reconstruction_loss(
-                    preds, targets, loss_mask, query_tracks
+                    preds, targets, loss_mask, query_tracks,
+                    ignore_zero_targets=ignore_zero_targets,
                 )
 
             batch_size = queries[0].size(0)
@@ -653,6 +660,15 @@ def evaluate(
         centered_pred = masked_pred - masked_pred.mean()
         denom_pearson = (centered_target.pow(2).sum() * centered_pred.pow(2).sum()).sqrt().clamp_min(1e-12)
         result[f"val_{name}_pearsonr"] = float(((centered_target * centered_pred).sum() / denom_pearson).item())
+
+        # R2 restricted to positions whose truth is non-zero (zero-heavy external tracks)
+        keep = masked_target > 1e-6
+        if int(keep.sum().item()) >= 2 and not keep.all():
+            tz, pz = masked_target[keep], masked_pred[keep]
+            ss_res_z = ((tz - pz) ** 2).sum()
+            ss_tot_z = ((tz - tz.mean()) ** 2).sum().clamp_min(1e-12)
+            result[f"val_{name}_r2_nonzero"] = float((1.0 - ss_res_z / ss_tot_z).item())
+            result[f"val_{name}_n_nonzero"] = int(keep.sum().item())
 
     if not return_predictions:
         return result
@@ -878,7 +894,8 @@ def run_experiment(
                     sequence_present=sequence_present,
                 )
                 total_loss, losses = compute_masked_reconstruction_loss(
-                    preds, targets, loss_mask, query_tracks
+                    preds, targets, loss_mask, query_tracks,
+                    ignore_zero_targets=args.ignore_zero_targets,
                 )
                 total_loss = total_loss / args.gradient_accumulation_steps
 
@@ -905,6 +922,7 @@ def run_experiment(
             query_tracks, context_tracks, amp=args.amp, mask_seed=args.seed + 1000,
             mask_neighborhood_bp=args.mask_neighborhood_bp,
             loss_mask_mode="hide_cpg",
+            ignore_zero_targets=args.ignore_zero_targets,
         )
 
         if scheduler is not None:
@@ -955,6 +973,7 @@ def run_experiment(
         query_tracks, context_tracks, amp=args.amp, mask_seed=args.seed + 1000,
         mask_neighborhood_bp=args.mask_neighborhood_bp,
         loss_mask_mode="hide_cpg",
+        ignore_zero_targets=args.ignore_zero_targets,
     )
     save_checkpoint(
         last_checkpoint_path,
@@ -974,6 +993,7 @@ def run_experiment(
             query_tracks, context_tracks, amp=args.amp, mask_seed=args.seed + 1000,
             mask_neighborhood_bp=args.mask_neighborhood_bp,
             loss_mask_mode="hide_cpg",
+            ignore_zero_targets=args.ignore_zero_targets,
         )
 
     # Held-out test: evaluated exactly once on the best checkpoint with its own
@@ -990,6 +1010,7 @@ def run_experiment(
                 mask_neighborhood_bp=args.mask_neighborhood_bp,
                 loss_mask_mode="hide_cpg",
                 return_predictions=True,
+                ignore_zero_targets=args.ignore_zero_targets,
             )
         else:
             test_metrics = evaluate(
@@ -1102,6 +1123,12 @@ def parse_args():
                              "query (queries do NOT see each other). "
                              "'all-others': DNA sequence + every other signal track, so each query also sees "
                              "the other query tracks (e.g. 5hmC keeps access to 5mC) via its own context.")
+    parser.add_argument(
+        "--ignore-zero-targets",
+        action="store_true",
+        help="exclude positions whose truth is exactly 0 from the loss and metrics "
+             "(zero-heavy external tracks where 0 encodes no-call)",
+    )
     parser.add_argument("--mask-fraction", type=float, default=0.15,
                         help="Fraction of CpG positions masked per window (shared across all tracks).")
     parser.add_argument("--drop-p-5mc", type=float, default=0.1)

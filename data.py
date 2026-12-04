@@ -49,7 +49,16 @@ def add_clip_at_zero_argument(parser):
 
 
 def get_sequence(chrom: str, start: int, end: int, genome: pyfaidx.Fasta) -> str:
-    return genome[chrom][start - 1 : end].seq
+    start0, end0 = int(start), int(end)
+    want = max(1, end0 - start0 + 1)
+    start = max(1, start0)
+    seq = genome[chrom][start - 1 : end0].seq.upper()
+    pad_left = start - start0
+    if pad_left > 0:
+        seq = "N" * pad_left + seq
+    if len(seq) < want:
+        seq = seq + "N" * (want - len(seq))
+    return seq[:want]
 
 
 def fast_tabix_to_track(tbx: pysam.TabixFile, chrom: str, start_1based: int, end_1based: int) -> np.ndarray:
@@ -160,10 +169,21 @@ def read_track_region(
 ) -> np.ndarray:
     """Read a track region as a 1D numpy array. ``fmt`` is 'bigwig' or 'bedgraph'."""
     resolved_chrom = resolve_tabix_chrom(handle, chrom)
+    # Windows are recentred to the target length, so a window near a chromosome
+    # start carries a negative coordinate; clip it and zero-pad the clipped part
+    # instead of asking tabix/bigWig for an out-of-range interval (pysam raises
+    # "start out of range").
+    start0, end0 = int(start), int(end)
+    want = max(1, end0 - start0 + 1)
+    start = max(1, start0)
+    end = max(start, end0)
     if fmt == "bigwig":
         values = np.nan_to_num(handle.values(resolved_chrom, start, end + 1), nan=0.0)
     else:
         values = fast_tabix_to_track(handle, resolved_chrom, start, end)
+    if len(values) < want:
+        values = np.concatenate([np.zeros(want - len(values), dtype=values.dtype), values])
+    values = values[:want]
     if clip_at_zero:
         values = np.maximum(values, 0.0)
     return values

@@ -22,6 +22,9 @@ dist/
 logs/
 examples/
 deliverables/
+data/
+gwas_dmr/
+scripts/
 
 # Virtual environments
 .venv/
