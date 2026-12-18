@@ -3,6 +3,7 @@
 # trained on 16 kb tiles that are NOT CpG islands (131,220 tiles on chr1-7,10-19),
 # with chr8/9/X/Y held out as test. 5 epochs, low LR.
 #
+#   ARM=Q            : island:outside = 25:75,  dmr = mix25_2575.bed
 #   ARM=G  (default) : genome-wide tiles,       dmr = genomewide_pool_plus_test.bed
 #   ARM=C            : cCRE control (+5 ep on exactly the pool6 data/recipe)
 source /home/junyichen/anaconda3/etc/profile.d/conda.sh
@@ -19,10 +20,18 @@ FASTA="/data2st1/junyi/ref/GRCm38.p6.genome.fa"
 CKPT="${CKPT:-/data1st1/junyi/output/mmllm/ALL_GROUPS/cCRE_cpg_mixedbudget_whole/scratch30ep/2026-11-17-20-13-29_pooled6_mbwhole_best_480822.pt}"
 GW="/home/junyichen/code/mmllm/deliverables/genomewide_2026-12-03"
 
-if [[ "$ARM" == "M" ]]; then
+if [[ "$ARM" == "Q" ]]; then
+  DMR="$GW/mix25_2575.bed"
+  TEST_BED="--test-bed $GW/mix50_holdout.bed"
+  OUT_DIR="${OUT_DIR:-output/ALL_GROUPS/mix25_island_outside/scratch3ep}"
+elif [[ "$ARM" == "M" ]]; then
   DMR="$GW/mix50_5050.bed"
   TEST_BED="--test-bed $GW/mix50_holdout.bed"
   OUT_DIR="${OUT_DIR:-output/ALL_GROUPS/mix50_island_outside/scratch3ep}"
+elif [[ "$ARM" == "R" ]]; then
+  DMR="$GW/mix75_7525.bed"
+  TEST_BED="--test-bed $GW/mix50_holdout.bed"
+  OUT_DIR="${OUT_DIR:-output/ALL_GROUPS/mix75_island_outside/scratch3ep}"
 elif [[ "$ARM" == "C" ]]; then
   DMR="/data2st1/junyi/generegion_vM23/cCRE_cpg.bed"
   TEST_BED=""

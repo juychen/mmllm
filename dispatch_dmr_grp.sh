@@ -1,4 +1,5 @@
 #!/bin/bash
+if [[ ${1:-} == --full ]]; then shift; exec bash "$(dirname "$0")/run_dmr_full.sh" "$@"; fi
 set +u
 cd /home/junyichen/code/mmllm
 GPUS=(0 1 2 3 6 7)

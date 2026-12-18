@@ -1038,6 +1038,8 @@ class MultiQueryMaskedPretrainingModel(nn.Module):
         query_present: list[torch.Tensor] | None = None,
         track_present: list[torch.Tensor] | None = None,
         sequence_present: torch.Tensor | None = None,
+        *,
+        context_queries: list[torch.Tensor] | None = None,
     ) -> list[torch.Tensor]:
         if len(query_tracks) != self.num_queries:
             raise ValueError(f"expected {self.num_queries} query tracks, got {len(query_tracks)}")
@@ -1067,6 +1069,19 @@ class MultiQueryMaskedPretrainingModel(nn.Module):
                 h = h * keep + self.context_track_mask_tokens[k].view(1, 1, -1) * (1.0 - keep)
             track_hidden.append(h)
 
+        # For attribution, perturb the other queries as context while keeping
+        # each query's own trunk intact. The same position masks still apply.
+        trunk_hidden = track_hidden[:self.num_queries]
+        if context_queries is not None:
+            if (len(context_queries) != self.num_queries or query_present is not None
+                    or self.context_mode != "all-others"):
+                raise ValueError("context_queries requires all-others with all query trunks present")
+            for i, query in enumerate(context_queries):
+                h = self.query_norms[i](self.query_projs[i](query))
+                if position_mask is not None:
+                    h = self._apply_position_mask(h, self.query_pos_tokens[i], position_mask)
+                track_hidden[i] = h
+
         sequence_hidden = self.sequence_norm(self.sequence_proj(sequence_tensor))
         if sequence_present is not None:
             sequence_hidden = (
@@ -1083,7 +1098,7 @@ class MultiQueryMaskedPretrainingModel(nn.Module):
             if context is None:
                 context = self._fuse_context(sequence_hidden, track_hidden, self.context_specs[i])
                 context_cache[key] = context
-            hidden = track_hidden[i]
+            hidden = trunk_hidden[i]
             if self.position_encoding is not None:
                 hidden = self.position_encoding(hidden)
             for block in self.blocks:
